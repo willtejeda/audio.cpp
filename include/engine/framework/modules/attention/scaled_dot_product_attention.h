@@ -13,6 +13,7 @@ enum class ScaledDotProductAttentionLowering {
     Flash,
     FlashPreserveViews,
     ExplicitCpuPerHead,
+    CudaFlashF16Head40,
 };
 
 enum class AttentionCausality {
@@ -25,6 +26,12 @@ struct ScaledDotProductAttentionConfig {
     ScaledDotProductAttentionLowering lowering = ScaledDotProductAttentionLowering::Explicit;
     ggml_prec precision = GGML_PREC_F32;
     AttentionCausality causality = AttentionCausality::NonCausal;
+    // Override 1/sqrt(head_dim), e.g. when Q/K have zero-padded head widths.
+    std::optional<float> scale = std::nullopt;
+    // Flash lowering only: align CUDA head channels to a power-of-two width
+    // of at least 64, preserving the original scale and output width.
+    // Other backends retain their native head width.
+    bool pad_head_dim = false;
 };
 
 class ScaledDotProductAttentionModule {

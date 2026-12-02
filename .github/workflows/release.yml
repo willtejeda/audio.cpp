@@ -1,8 +1,8 @@
 # audio.cpp - release.yml
 #
 # Ported from llama.cpp's release workflow and stripped to the backends
-# audio.cpp ships: CPU, CUDA, Vulkan, Metal (ROCm kept as best-effort,
-# disabled like llama.cpp). Windows CUDA uses the GGML_BACKEND_DL model so the
+# audio.cpp ships: CPU, CUDA, Vulkan, Metal and best-effort HIP test builds.
+# Windows CUDA uses the GGML_BACKEND_DL model so the
 # CUDA backend is shipped once as ggml-cuda.dll (thin cli/server/gguf shells)
 # with the heavy CUDA runtime DLLs in a separate cudart...zip, and the release
 # job publishes.
@@ -106,6 +106,25 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+  server-config-examples:
+    name: Server config examples
+    needs: get-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repository || github.repository }}
+          ref: ${{ needs.get-version.outputs.source_sha }}
+      - name: Package server config examples
+        env:
+          TAG: ${{ needs.get-version.outputs.tag }}
+        run: zip -qr "audio-${TAG}-server-config-examples.zip" LICENSE examples/server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-${{ needs.get-version.outputs.tag }}-server-config-examples
+          path: audio-${{ needs.get-version.outputs.tag }}-server-config-examples.zip
+          if-no-files-found: error
+
   macos-metal:
     name: macOS (${{ matrix.build }})
     needs: [check-release, get-version]
@@ -118,12 +137,12 @@ jobs:
           - build: 'arm64'
             arch: 'arm64'
             os: macos-26
-            defines: '-DGGML_METAL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF'
+            backend: metal
           - build: 'x64'
             arch: 'x64'
-            os: macos-15-intel
+            os: macos-26-intel
             # Metal disabled on x64 (GitHub Intel runners have no usable GPU)
-            defines: '-DGGML_METAL=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF'
+            backend: cpu
     steps:
       - uses: actions/checkout@v4
         with:
@@ -136,7 +155,10 @@ jobs:
             -DCMAKE_INSTALL_RPATH='@loader_path' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DENGINE_ENABLE_CUDA=OFF -DENGINE_ENABLE_VULKAN=OFF \
             -DAUDIOCPP_VERSION=${{ needs.get-version.outputs.version }} \
-            ${{ matrix.defines }} ${{ env.CMAKE_ARGS }}
+            -DGGML_METAL=${{ matrix.backend == 'metal' && 'ON' || 'OFF' }} \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF \
+            ${{ env.CMAKE_ARGS }}
       - name: Build
         run: cmake --build build --config Release --parallel "$(sysctl -n hw.logicalcpu)" --target ${{ env.BUILD_TARGETS }}
       - name: Stage bundle
@@ -146,7 +168,7 @@ jobs:
           cp -r model_specs build/bin/model_specs 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
-          name: audio-${{ needs.get-version.outputs.tag }}-bin-macos-${{ matrix.arch }}-metal
+          name: audio-${{ needs.get-version.outputs.tag }}-bin-macos-${{ matrix.arch }}-${{ matrix.backend }}
           path: build/bin/*
       - name: Build and stage C API library
         run: |
@@ -157,18 +179,18 @@ jobs:
           cp LICENSE dist-lib/
           find build/bin -maxdepth 1 \( -name '*.so*' -o -name '*.dylib' \) -exec cp -P {} dist-lib/libs/ \;
           mv build/bin/libaudiocpp* dist-lib/libs/
-          tar -czf audio-${{ needs.get-version.outputs.tag }}-lib-macos-${{ matrix.arch }}-metal.tar.gz -C dist-lib .
+          tar -czf audio-${{ needs.get-version.outputs.tag }}-lib-macos-${{ matrix.arch }}-${{ matrix.backend }}.tar.gz -C dist-lib .
       - uses: actions/upload-artifact@v4
         with:
-          name: audio-${{ needs.get-version.outputs.tag }}-lib-macos-${{ matrix.arch }}-metal
-          path: audio-${{ needs.get-version.outputs.tag }}-lib-macos-${{ matrix.arch }}-metal.tar.gz
+          name: audio-${{ needs.get-version.outputs.tag }}-lib-macos-${{ matrix.arch }}-${{ matrix.backend }}
+          path: audio-${{ needs.get-version.outputs.tag }}-lib-macos-${{ matrix.arch }}-${{ matrix.backend }}.tar.gz
 
 
   linux-cpu:
     name: Ubuntu x64 (CPU)
     needs: [check-release, get-version]
     if: ${{ needs.check-release.outputs.should_release == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -214,7 +236,7 @@ jobs:
     name: Ubuntu x64 (CPU portable)
     needs: [check-release, get-version]
     if: ${{ needs.check-release.outputs.should_release == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -262,7 +284,7 @@ jobs:
     name: Ubuntu x64 (Vulkan)
     needs: [check-release, get-version]
     if: ${{ needs.check-release.outputs.should_release == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -308,7 +330,7 @@ jobs:
     name: Ubuntu x64 (Vulkan portable)
     needs: [check-release, get-version]
     if: ${{ needs.check-release.outputs.should_release == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -581,9 +603,9 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          .\scripts\build_windows.ps1 -Preset windows-cpu-release -Target audiocpp_cli -DeploymentBuild -NativeModelManager -CpuArch baseline -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
-          .\scripts\build_windows.ps1 -Preset windows-cpu-release -Target audiocpp_server -DeploymentBuild -NativeModelManager -CpuArch baseline -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
-          .\scripts\build_windows.ps1 -Preset windows-cpu-release -Target audiocpp_gguf -DeploymentBuild -NativeModelManager -CpuArch baseline -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
+          .\scripts\build_windows.ps1 -Preset windows-cpu-release -Target audiocpp_cli -DeploymentBuild -NativeModelManager -CpuArch all -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
+          .\scripts\build_windows.ps1 -Preset windows-cpu-release -Target audiocpp_server -DeploymentBuild -NativeModelManager -CpuArch all -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
+          .\scripts\build_windows.ps1 -Preset windows-cpu-release -Target audiocpp_gguf -DeploymentBuild -NativeModelManager -CpuArch all -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
       - name: Bundle VC runtime
         shell: pwsh
         working-directory: build/windows-cpu-release/bin
@@ -738,10 +760,10 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          .\scripts\build_windows.ps1 -Preset windows-vulkan-release -ConfigureOnly -DeploymentBuild -NativeModelManager -CpuArch baseline -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
+          .\scripts\build_windows.ps1 -Preset windows-vulkan-release -ConfigureOnly -DeploymentBuild -NativeModelManager -CpuArch all -Llamafile OFF -Version ${{ needs.get-version.outputs.version }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # The existing baseline preset disables AVX; also remove the remaining
-          # optional x86 extensions for this new portable target only.
+          # Keep the baseline backend portable; individual CPU variants select
+          # their own ISA flags.
           cmake -S . -B build/windows-vulkan-release -DGGML_SSE42=OFF -DGGML_BMI2=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build/windows-vulkan-release --config Release --parallel $env:NUMBER_OF_PROCESSORS --target ($env:BUILD_TARGETS -split ' ')
@@ -914,12 +936,6 @@ jobs:
           name: audio-${{ needs.get-version.outputs.tag }}-cudart-windows-x64-cuda${{ matrix.label }}
           path: build/cudart/*
 
-  # Best-effort ROCm builds. Kept OUT of the release `needs` and commented by
-  # default (llama.cpp ships its ROCm job disabled as well) because GitHub
-  # runners have no AMD GPU and HIP toolchain provisioning is heavy. Enable by
-  # uncommenting and pointing at a runner that can provide a ROCm/HIP runtime.
-  #   linux-rocm:
-  #     ...
       - name: Build and stage C API library
         shell: pwsh
         run: |
@@ -942,12 +958,26 @@ jobs:
           name: audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-cuda${{ matrix.label }}
           path: audio-${{ needs.get-version.outputs.tag }}-lib-windows-x64-cuda${{ matrix.label }}.zip
 
+  hip:
+    name: HIP test binaries (best-effort)
+    needs: [check-release, get-version]
+    if: ${{ needs.check-release.outputs.should_release == 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/release-hip.yml
+    with:
+      source_repository: ${{ inputs.source_repository || github.repository }}
+      source_sha: ${{ needs.get-version.outputs.source_sha }}
+      version: ${{ needs.get-version.outputs.tag }}
+
 
   release:
     name: Create release
     needs:
       - check-release
       - get-version
+      - server-config-examples
       - macos-metal
       - linux-cpu
       - linux-cpu-portable
@@ -960,12 +990,15 @@ jobs:
       - linux-cuda-colab
       - linux-cuda-library
       - windows-vulkan-portable
+      # Wait for any HIP artifacts, but do not require success, like Colab.
+      - hip
     if: >-
       ${{
         always() &&
         needs.check-release.outputs.should_release == 'true' &&
         (github.ref_type == 'tag' || inputs.publish) &&
         needs.get-version.result == 'success' &&
+        needs.server-config-examples.result == 'success' &&
         needs.macos-metal.result == 'success' &&
         needs.linux-cpu.result == 'success' &&
         needs.linux-cpu-portable.result == 'success' &&
@@ -991,6 +1024,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release-assets
+          pattern: '{audio-*,hip-release-*}'
       # Each artifact downloads into release-assets/<artifact-name>/ holding the raw
       # bundle (binaries + tools/ + model_specs/). Archive per platform here so
       # the release ships the same zip/tar.gz layout as before; artifact names
@@ -1007,7 +1041,11 @@ jobs:
             name="${d%/}"
             echo "Packing ${name}"
             case "$name" in
-              *-lib-*|*-cudart-ubuntu-*)
+              hip-release-*)
+                # HIP archives are prepacked to preserve executable permissions.
+                find "$d" -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec mv {} . \;
+                ;;
+              *-lib-*|*-cudart-ubuntu-*|*-server-config-examples)
                 mv "$d"* .
                 ;;
               *windows*)

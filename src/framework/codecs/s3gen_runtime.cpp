@@ -1,5 +1,6 @@
 #include "engine/framework/assets/tensor_source.h"
 #include "engine/framework/debug/profiler.h"
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/deferred_tensor_writer.h"
 #include "engine/framework/core/execution_context.h"
@@ -282,7 +283,7 @@ S3FlowCFMOutputs compute_s3_flow_cfm_meanflow(
 
 class S3GenSessionCache {
 public:
-    explicit S3GenSessionCache(engine::core::BackendConfig backend = {});
+    explicit S3GenSessionCache(engine::core::BackendConfig backend = {}, bool retain_encoder_graphs = false);
     ~S3GenSessionCache();
 
     S3GenSessionCache(const S3GenSessionCache &) = delete;
@@ -1283,7 +1284,7 @@ private:
             const engine::core::BackendConfig &)
             : execution_context_(weights.execution_context) {
             ggml_init_params params = {};
-            params.mem_size = 192ull * 1024ull * 1024ull;
+            params.mem_size = 32ull * 1024ull * 1024ull;
             params.mem_buffer = nullptr;
             params.no_alloc = true;
             ggml_ = ggml_init(params);
@@ -1390,7 +1391,7 @@ private:
                 const engine::core::BackendConfig &)
                 : execution_context_(&execution_context) {
                 ggml_init_params params = {};
-                params.mem_size = 192ull * 1024ull * 1024ull;
+                params.mem_size = 32ull * 1024ull * 1024ull;
                 params.mem_buffer = nullptr;
                 params.no_alloc = true;
                 ggml_ = ggml_init(params);
@@ -1477,7 +1478,7 @@ private:
                 const engine::core::BackendConfig &)
                 : execution_context_(&execution_context) {
                 ggml_init_params params = {};
-                params.mem_size = 128ull * 1024ull * 1024ull;
+                params.mem_size = 32ull * 1024ull * 1024ull;
                 params.mem_buffer = nullptr;
                 params.no_alloc = true;
                 ggml_ = ggml_init(params);
@@ -1547,7 +1548,7 @@ private:
             const engine::core::BackendConfig &)
             : execution_context_(weights.execution_context) {
             ggml_init_params params = {};
-            params.mem_size = 192ull * 1024ull * 1024ull;
+            params.mem_size = 32ull * 1024ull * 1024ull;
             params.mem_buffer = nullptr;
             params.no_alloc = true;
             ggml_ = ggml_init(params);
@@ -1623,7 +1624,7 @@ private:
             const engine::core::BackendConfig &)
             : execution_context_(&execution_context) {
             ggml_init_params params = {};
-            params.mem_size = 64ull * 1024ull * 1024ull;
+            params.mem_size = 16ull * 1024ull * 1024ull;
             params.mem_buffer = nullptr;
             params.no_alloc = true;
             ggml_ = ggml_init(params);
@@ -1749,7 +1750,7 @@ public:
         cached_attention_mask_values_.clear();
 
         ggml_init_params params = {};
-        params.mem_size = 512ull * 1024ull * 1024ull;
+        params.mem_size = 32ull * 1024ull * 1024ull;
         params.mem_buffer = nullptr;
         params.no_alloc = true;
         graph_ggml_ = ggml_init(params);
@@ -1836,6 +1837,7 @@ public:
 
         graph_ = ggml_new_graph_custom(graph_ggml_, 262144, false);
         ggml_build_forward_expand(graph_, output_tensor_.tensor);
+        engine::debug::timing_log_context_reservation("s3gen.decoder.graph", graph_ggml_);
         gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
         if (gallocr_ == nullptr ||
             !ggml_gallocr_reserve(gallocr_, graph_) ||
@@ -2055,7 +2057,7 @@ std::shared_ptr<const S3FlowEncoderWeights> load_s3_flow_encoder_weights(
         execution_context.backend(),
         execution_context.backend_type(),
         "s3gen.encoder.weights",
-        1024ull * 1024ull * 1024ull);
+        8ull * 1024ull * 1024ull);
     // ggml_get_rows (used by S3TokenEmbeddingGraph for this lookup table) only supports F32/F16
     // and legacy quant types on the CUDA backend, not K-quants -- pin this one small table
     // (~6.7 MB in F16) to F16 regardless of the requested weight_storage_type so a Q4_K/Q5_K/...
@@ -2131,7 +2133,7 @@ std::shared_ptr<const S3FlowDecoderWeights> load_s3_flow_decoder_weights(
         execution_context.backend(),
         execution_context.backend_type(),
         "s3gen.decoder.weights",
-        2048ull * 1024ull * 1024ull);
+        8ull * 1024ull * 1024ull);
 
     auto load_causal_block = [&](const std::string & prefix, int64_t in_channels, int64_t out_channels) {
         S3FlowDecoderWeights::CausalBlockWeights block;
@@ -2578,7 +2580,7 @@ public:
         : frames_(frames),
           execution_context_(&execution_context) {
         ggml_init_params params = {};
-        params.mem_size = 64ull * 1024ull * 1024ull;
+        params.mem_size = 16ull * 1024ull * 1024ull;
         params.mem_buffer = nullptr;
         params.no_alloc = true;
         ggml_ = ggml_init(params);
@@ -2682,10 +2684,10 @@ std::vector<float> make_gaussian_full_noise(int64_t channels, int64_t frames, ui
 }  // namespace
 
 struct S3GenSessionCache::State {
-    explicit State(engine::core::BackendConfig backend_value)
+    State(engine::core::BackendConfig backend_value, bool retain_graphs)
         : backend(std::move(backend_value)),
           token_capacity_controller(runtime::GraphCapacityMode::Grow),
-          flow_cache(backend) {}
+          flow_cache(backend), retain_encoder_graphs(retain_graphs) {}
 
     struct PreparedCapacity {
         int64_t token_capacity = 0;
@@ -2742,6 +2744,10 @@ struct S3GenSessionCache::State {
         const S3FlowEncoderWeights & weights,
         int64_t token_count,
         const engine::core::BackendConfig & backend_config) {
+        if (retain_encoder_graphs && prepared_capacity.token_capacity != token_count) {
+            // Do not pad shorter requests to a previous long request's capacity.
+            release_pre_cfm_graphs();
+        }
         auto adapter = make_token_capacity_adapter(weights, backend_config);
         token_capacity_controller.ensure_prepared(adapter, token_count);
         const int64_t selected_capacity = token_capacity_controller.select_capacity_for_run(adapter, token_count);
@@ -2765,10 +2771,11 @@ struct S3GenSessionCache::State {
     runtime::GraphCapacityController token_capacity_controller;
     S3FlowSessionCache flow_cache;
     PreparedCapacity prepared_capacity;
+    bool retain_encoder_graphs;
 };
 
-S3GenSessionCache::S3GenSessionCache(engine::core::BackendConfig backend)
-    : state_(std::make_unique<State>(backend)) {}
+S3GenSessionCache::S3GenSessionCache(engine::core::BackendConfig backend, bool retain_encoder_graphs)
+    : state_(std::make_unique<State>(backend, retain_encoder_graphs)) {}
 
 S3GenSessionCache::~S3GenSessionCache() = default;
 
@@ -2862,7 +2869,7 @@ S3Token2MelOutputs compute_s3_token2mel_inference(
             " speech_tokens=" +
             std::to_string(speech_token_count));
     }
-    cache.state_->release_pre_cfm_graphs();
+    if (!cache.state_->retain_encoder_graphs) cache.state_->release_pre_cfm_graphs();
     const auto cfm_started = std::chrono::steady_clock::now();
     // Meanflow-distilled decoders (Chatterbox Turbo) use a plain, non-CFG Euler solve driven by
     // two time inputs per step; see S3FlowDecoderWeights::meanflow and
@@ -2956,7 +2963,7 @@ struct S3GenRuntime::Impl {
     Impl(std::shared_ptr<const assets::TensorSource> source,
          const core::ExecutionContext & context, const S3GenConfig & config,
          const S3GenRuntimeOptions & options, const S3GenWeightBinding & binding)
-        : execution(context), cache(context.config()) {
+        : execution(context), cache(context.config(), options.retain_encoder_graphs) {
         if (config.encoder.heads <= 0 || config.encoder.hidden_size <= 0 ||
             config.encoder.hidden_size % config.encoder.heads != 0 ||
             config.encoder.hidden_size % 2 != 0 || config.encoder.upsample_factor <= 0 ||
