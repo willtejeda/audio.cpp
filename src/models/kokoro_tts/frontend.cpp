@@ -85,25 +85,27 @@ std::vector<std::pair<const KokoroVoicePack *, double>> resolve_voice_blend(
         return {{&it->second, 1.0}};
     }
     static const std::regex component(R"(\s*([^+()\s]+)\s*(?:\(([^()]*)\)\s*)?)");
+    constexpr auto voice_help = " (see GET /v1/audio/voices for this model's voices)";
     std::vector<std::pair<const KokoroVoicePack *, double>> voices;
     double total_weight = 0.0;
     auto begin = expression.begin();
     while (begin != expression.end()) {
         std::match_results<std::string::const_iterator> match;
         if (!std::regex_search(begin, expression.end(), match, component, std::regex_constants::match_continuous)) {
-            throw std::runtime_error("invalid Kokoro voice blend: " + expression);
+            throw std::invalid_argument("invalid Kokoro voice blend: " + expression + voice_help);
         }
         const auto id = match[1].str();
         const auto it = assets.voices.find(id);
         if (it == assets.voices.end()) {
-            throw std::runtime_error("unknown Kokoro voice id: " + id);
+            throw std::invalid_argument("unknown Kokoro voice id: " + id + voice_help);
         }
         double weight = 1.0;
         if (match[2].matched) {
             std::istringstream number(trim_ascii(match[2].str()));
             if (!(number >> weight) || number.peek() != std::char_traits<char>::eof() ||
                 !std::isfinite(weight) || weight < 0.0) {
-                throw std::runtime_error("Kokoro voice weights must be finite and nonnegative: " + expression);
+                throw std::invalid_argument(
+                    "Kokoro voice weights must be finite and nonnegative: " + expression + voice_help);
             }
         }
         voices.emplace_back(&it->second, weight);
@@ -111,11 +113,11 @@ std::vector<std::pair<const KokoroVoicePack *, double>> resolve_voice_blend(
         begin = match[0].second;
         if (begin == expression.end()) break;
         if (*begin++ != '+' || begin == expression.end()) {
-            throw std::runtime_error("invalid Kokoro voice blend: " + expression);
+            throw std::invalid_argument("invalid Kokoro voice blend: " + expression + voice_help);
         }
     }
     if (!std::isfinite(total_weight) || total_weight <= 0.0) {
-        throw std::runtime_error("Kokoro voice weights must have a positive finite sum: " + expression);
+        throw std::invalid_argument("Kokoro voice weights must have a positive finite sum: " + expression + voice_help);
     }
     for (auto & entry : voices) entry.second /= total_weight;
     return voices;
